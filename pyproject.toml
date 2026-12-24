@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fulfillment-lakehouse"
+version = "1.0.0"
+authors = [{ name = "Tejaswini Yerra" }]
+description = "PostgreSQL + MongoDB to a Delta lakehouse, with data quality, SCD2 and a supplier-risk graph"
+requires-python = ">=3.10"
+dependencies = ["psycopg[binary]>=3.2", "pymongo>=4.9", "neo4j>=5.25"]
+
+[project.optional-dependencies]
+# Databricks already provides Spark and Delta, so they are not core dependencies.
+local = ["pyspark==4.0.1", "delta-spark==4.0.0", "matplotlib>=3.9", "pandas>=2.2"]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[project.scripts]
+lakehouse = "lakehouse.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 125
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E731"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

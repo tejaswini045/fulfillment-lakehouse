@@ -1,0 +1,68 @@
+# Databricks Asset Bundle: packages the same Python code the tests run and defines the job.
+bundle:
+  name: fulfillment-lakehouse
+
+variables:
+  lake_root:
+    description: The lakeRoot output of infra/main.bicep, e.g. abfss://lake@<account>.dfs.core.windows.net
+
+artifacts:
+  wheel:
+    type: whl
+    path: ..
+    build: pip wheel --no-deps --wheel-dir dist .
+
+resources:
+  jobs:
+    lakehouse:
+      name: fulfillment-lakehouse
+      max_concurrent_runs: 1
+      parameters:
+        - name: batch_id
+          default: "2026-12-01"
+      job_clusters:
+        - job_cluster_key: small
+          new_cluster:
+            spark_version: 17.3.x-scala2.13 # Spark 4.0, the version the tests use
+            node_type_id: Standard_D4ds_v5
+            num_workers: 1
+            data_security_mode: SINGLE_USER
+      tasks:
+        - task_key: bronze
+          job_cluster_key: small
+          python_wheel_task: &wheel
+            package_name: fulfillment-lakehouse
+            entry_point: lakehouse
+            parameters: [step, bronze, --batch-id, "{{job.parameters.batch_id}}", --lake-root, "${var.lake_root}"]
+          libraries: &libraries
+            - whl: ../dist/*.whl
+        - task_key: silver
+          depends_on: [{ task_key: bronze }]
+          job_cluster_key: small
+          python_wheel_task:
+            <<: *wheel
+            parameters: [step, silver, --batch-id, "{{job.parameters.batch_id}}", --lake-root, "${var.lake_root}"]
+          libraries: *libraries
+        - task_key: gold
+          depends_on: [{ task_key: silver }]
+          job_cluster_key: small
+          python_wheel_task:
+            <<: *wheel
+            parameters: [step, gold, --batch-id, "{{job.parameters.batch_id}}", --lake-root, "${var.lake_root}"]
+          libraries: *libraries
+        - task_key: marts
+          depends_on: [{ task_key: gold }]
+          job_cluster_key: small
+          python_wheel_task:
+            <<: *wheel
+            parameters: [step, marts, --batch-id, "{{job.parameters.batch_id}}", --lake-root, "${var.lake_root}"]
+          libraries: *libraries
+
+targets:
+  dev:
+    mode: development
+    default: true
+  prod:
+    mode: production
+    workspace:
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}

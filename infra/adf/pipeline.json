@@ -1,0 +1,131 @@
+{
+  "description": "Copy every active source object for one window, run the lakehouse job, then commit the watermark.",
+  "concurrency": 1,
+  "parameters": { "windowEnd": { "type": "string" } },
+  "activities": [
+    {
+      "name": "GetSourceObjects",
+      "type": "Lookup",
+      "policy": { "timeout": "0.00:10:00", "retry": 2, "retryIntervalInSeconds": 60 },
+      "typeProperties": {
+        "source": {
+          "type": "AzureSqlSource",
+          "sqlReaderQuery": "SELECT object_name, source_system, CONVERT(VARCHAR(19), DATEADD(MINUTE, -30, watermark_value), 126) + 'Z' AS low FROM etl.source_object WHERE is_active = 1"
+        },
+        "dataset": { "referenceName": "ds_control", "type": "DatasetReference" },
+        "firstRowOnly": false
+      }
+    },
+    {
+      "name": "ForEachObject",
+      "type": "ForEach",
+      "dependsOn": [{ "activity": "GetSourceObjects", "dependencyConditions": ["Succeeded"] }],
+      "typeProperties": {
+        "items": { "value": "@activity('GetSourceObjects').output.value", "type": "Expression" },
+        "batchCount": 4,
+        "activities": [
+          {
+            "name": "WhichSource",
+            "type": "IfCondition",
+            "typeProperties": {
+              "expression": { "value": "@equals(item().source_system, 'postgres')", "type": "Expression" },
+              "ifTrueActivities": [
+                {
+                  "name": "CopyFromPostgres",
+                  "type": "Copy",
+                  "policy": { "timeout": "0.02:00:00", "retry": 2, "retryIntervalInSeconds": 120 },
+                  "typeProperties": {
+                    "source": {
+                      "type": "AzurePostgreSqlSource",
+                      "query": {
+                        "value": "SELECT * FROM @{item().object_name} WHERE updated_at > '@{item().low}' AND updated_at <= '@{pipeline().parameters.windowEnd}'",
+                        "type": "Expression"
+                      }
+                    },
+                    "sink": {
+                      "type": "JsonSink",
+                      "storeSettings": { "type": "AzureBlobFSWriteSettings" },
+                      "formatSettings": { "type": "JsonWriteSettings", "filePattern": "setOfObjects" }
+                    }
+                  },
+                  "inputs": [{ "referenceName": "ds_postgres", "type": "DatasetReference" }],
+                  "outputs": [
+                    {
+                      "referenceName": "ds_landing",
+                      "type": "DatasetReference",
+                      "parameters": {
+                        "objectName": "@item().object_name",
+                        "batchId": "@formatDateTime(pipeline().parameters.windowEnd, 'yyyy-MM-dd')"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "ifFalseActivities": [
+                {
+                  "name": "CopyFromMongo",
+                  "type": "Copy",
+                  "policy": { "timeout": "0.02:00:00", "retry": 2, "retryIntervalInSeconds": 120 },
+                  "typeProperties": {
+                    "source": {
+                      "type": "MongoDbV2Source",
+                      "filter": {
+                        "value": "{\"updated_at\": {\"$gt\": \"@{item().low}\", \"$lte\": \"@{pipeline().parameters.windowEnd}\"}}",
+                        "type": "Expression"
+                      },
+                      "cursorMethods": { "project": "{\"_id\": 0}" }
+                    },
+                    "sink": {
+                      "type": "JsonSink",
+                      "storeSettings": { "type": "AzureBlobFSWriteSettings" },
+                      "formatSettings": { "type": "JsonWriteSettings", "filePattern": "setOfObjects" }
+                    }
+                  },
+                  "inputs": [{ "referenceName": "ds_mongo", "type": "DatasetReference" }],
+                  "outputs": [
+                    {
+                      "referenceName": "ds_landing",
+                      "type": "DatasetReference",
+                      "parameters": {
+                        "objectName": "@item().object_name",
+                        "batchId": "@formatDateTime(pipeline().parameters.windowEnd, 'yyyy-MM-dd')"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "RunLakehouseJob",
+      "type": "DatabricksJob",
+      "dependsOn": [{ "activity": "ForEachObject", "dependencyConditions": ["Succeeded"] }],
+      "policy": { "timeout": "0.03:00:00", "retry": 1, "retryIntervalInSeconds": 300 },
+      "linkedServiceName": { "referenceName": "ls_databricks", "type": "LinkedServiceReference" },
+      "typeProperties": {
+        "jobId": "__DATABRICKS_JOB_ID__",
+        "jobParameters": {
+          "batch_id": "@formatDateTime(pipeline().parameters.windowEnd, 'yyyy-MM-dd')"
+        }
+      }
+    },
+    {
+      "name": "CommitWatermark",
+      "type": "SqlServerStoredProcedure",
+      "dependsOn": [{ "activity": "RunLakehouseJob", "dependencyConditions": ["Succeeded"] }],
+      "policy": { "timeout": "0.00:10:00", "retry": 2, "retryIntervalInSeconds": 60 },
+      "linkedServiceName": { "referenceName": "ls_control", "type": "LinkedServiceReference" },
+      "typeProperties": {
+        "storedProcedureName": "etl.usp_commit_batch",
+        "storedProcedureParameters": {
+          "batch_id": { "type": "DateTime", "value": "@formatDateTime(pipeline().parameters.windowEnd, 'yyyy-MM-dd')" },
+          "window_end": { "type": "DateTime", "value": "@pipeline().parameters.windowEnd" },
+          "adf_run_id": { "type": "String", "value": "@pipeline().RunId" }
+        }
+      }
+    }
+  ]
+}
